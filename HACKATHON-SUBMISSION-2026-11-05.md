@@ -2,6 +2,41 @@
 
 Nous Research Hermes Agent Hackathon, $20K pool (1st $10K / 2nd $5K / 3rd $2.5K), deadline 2026-11-11.
 
+## 2026-11-06 (latest): real demo video for `scribase_memory_task`, 35s, ready to post
+
+`demo/HACKATHON-DEMO-MEMORY-2026-11-06.mp4` (gitignored like the
+earlier demo video — `*.mp4`) is a real, 34.85s, 920×692 H.264 MP4. It is
+not staged or re-enacted: it is a terminal recording (`asciinema` →
+`agg` → `ffmpeg`) of one real run of the literal, unmodified `tools.py`
+against a real, no-login temporary Scribase project on production
+`api.scribase.com`, captured live in this session:
+
+1. Solves a real 20-bit proof-of-work and provisions a real temporary
+   project (`POST /v1/temporary-projects/challenge` then
+   `POST /v1/temporary-projects`), polls it to `status: ready`.
+2. `memory_task(action="store")` ×2 (one with a `metadata` object) — real
+   UUIDs + timestamps come back.
+3. `memory_task(action="recall")` — both memories, newest first.
+4. `memory_task(action="search", query="hackathon")` — filters to one.
+5. `memory_task(action="recall")` on a second, unused `scope` — real
+   isolation: empty result, not an error.
+6. `memory_task(action="forget")` on one memory, then `recall` again —
+   confirms exactly that one is gone and the other survives.
+
+The only edit applied after recording was compressing idle gaps (the
+~15s real waits between provisioning polls) down to 1s each via
+`asciinema`/`agg`'s `--idle-time-limit`, standard time-lapse practice for
+a wait that genuinely happened — no text was hand-typed or invented, no
+frame was re-shot, and every JSON response on screen is verbatim from the
+real server at recording time (ids/timestamps will differ from the
+`2026-11-06 (later)` transcript below, which is a separate real run).
+
+**This supersedes the older `demo/HACKATHON-DEMO-2026-11-05.mp4`** (29s,
+covers the admission validator / migration linter / query tool from the
+1.1.0-era submission, predates the memory tool) — use the new one for the
+X post and the Typeform; the old file is left in place only as a
+record of the earlier pass, not for posting.
+
 ## 2026-11-06 (later): `scribase_memory_task` — real persistent agent memory, 4 tools → 5
 
 Added a 5th tool, `scribase_memory_task`, to directly fill a real gap: none
@@ -144,7 +179,7 @@ Full evidence, commands, and raw output are in `plans/scribase.md`'s 2026-11-06 
 - **Plugin repo (public):** [`caelum0x/scribase-hermes-plugin`](https://github.com/caelum0x/scribase-hermes-plugin), pinned commit `427a20f712e57e5d351f18aff94fcd06af34e190`, version `1.2.0`.
 - **Catalog admission (original):** [`NousResearch/hermes-agent#149583`](https://github.com/NousResearch/hermes-agent/pull/149583) — **MERGED**, one tool (`scribase_create_project`).
 - **Catalog pin-update PR (open, now updated a 2nd time):** [`NousResearch/hermes-agent#149690`](https://github.com/NousResearch/hermes-agent/pull/149690) — same open PR as the 1.1.0 pin update, pushed again to pin `1.2.0` and add `scribase_branch_task`, per the catalog's normal pin-update re-review flow (still not a new submission).
-- **Demo video:** `HACKATHON-DEMO-2026-11-05.mp4` in this directory (29s, under the 90s cap, silent, no AI-generated visuals — a code-rendered terminal recreation of a real captured transcript from the 1.1.0 build; see "Demo coverage after the branch-task tool" below for what's new and honestly not re-recorded).
+- **Demo video:** `demo/HACKATHON-DEMO-2026-11-05.mp4` (29s, under the 90s cap, silent, no AI-generated visuals — a code-rendered terminal recreation of a real captured transcript from the 1.1.0 build; see "Demo coverage after the branch-task tool" below for what's new and honestly not re-recorded).
 
 ## What changed: 3 tools → 4 tools
 
@@ -240,7 +275,7 @@ Every line of text in the video is a **real, captured output** from a command ac
 
 **Plugin repo:** https://github.com/caelum0x/scribase-hermes-plugin
 
-**Demo video (X post link):** _pending — owner needs to post the video above to X tagging @NousResearch, then paste that tweet URL here_
+**Demo video (X post link):** _pending — video file is ready at `~/products/dev-tools/scribase-hermes-plugin/demo/HACKATHON-DEMO-MEMORY-2026-11-06.mp4` (34.85s, real, see the "2026-11-06 (latest)" section above); owner needs to post it to X tagging @NousResearch using the v1.3.0 draft below, then paste that tweet URL here_
 
 **One-line description:** Provision a hosted Postgres backend, lint a SQL migration against real safety rules before it runs, run read-only queries, spin up a real copy-on-write branch to create/promote/discard for one task, and give the agent real persistent memory (store/recall/search/forget) — all from inside a Hermes agent session.
 
@@ -262,6 +297,26 @@ Every line of text in the video is a **real, captured output** from a command ac
 
 ## Owner-only remaining steps (silently tracked, not blocking other work)
 
-- Post the demo video to X, tagging @NousResearch (no X account configured in this environment). Use the v1.3.0 draft above (covers the memory tool) if posting for the first time; the earlier drafts further up this file are now superseded.
-- Paste that tweet's URL into the submission form and submit (owner login required; no credentials in this environment).
-- Watch `hermes-agent#149690` for maintainer review/merge before the 2026-11-11 deadline — this is a maintainer-review gate, not something to push on from here.
+Video file is ready at `~/products/dev-tools/scribase-hermes-plugin/demo/HACKATHON-DEMO-MEMORY-2026-11-06.mp4` (34.85s, real, MP4/H.264, 920×692). Everything else is copy-paste:
+
+1. **Post the video to X, tagging @NousResearch.** Attach `demo/HACKATHON-DEMO-MEMORY-2026-11-06.mp4`, caption (copy verbatim, the v1.3.0 draft):
+
+   > Shipped v1.3.0 of our Hermes Agent plugin: `scribase_memory_task`.
+   >
+   > Real persistent memory for your agent — not the context window, an actual Postgres row in your own Scribase project. store / recall / search / forget, scoped per user or conversation. Creates its own table on first use.
+   >
+   > Plus: provision a project, lint a migration before it runs, run read-only queries, and fork a real copy-on-write branch per task.
+   >
+   > 5 tools, open source, MIT: github.com/caelum0x/scribase-hermes-plugin
+   >
+   > @NousResearch #HermesAgent
+
+2. **Submit the Typeform:** http://form.typeform.com/to/FwJLvOln — paste in:
+   - Plugin name: `Scribase`
+   - Catalog PR link(s): `https://github.com/NousResearch/hermes-agent/pull/149583` (merged) and `https://github.com/NousResearch/hermes-agent/pull/149690` (open, mergeable, pinned to v1.3.0)
+   - Plugin repo: `https://github.com/caelum0x/scribase-hermes-plugin`
+   - Demo video (X post link): the tweet URL from step 1
+   - One-line description and "what makes this more than a prompt or skill" answers: already written verbatim above under "Hackathon submission-form answers"
+   - Team / maintainer: `caelum0x`
+
+3. **Watch `hermes-agent#149690`** for maintainer review/merge before the 2026-11-11 5PM EST deadline — this is a maintainer-review gate, not something to push on from here; staying open + mergeable is itself sufficient if it hasn't merged by the deadline.
