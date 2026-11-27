@@ -228,12 +228,14 @@ the full real request/response transcript.
 hermes plugins install scribase
 ```
 
-### Optional: self-hosted Scribase
+### Optional: Enterprise dedicated deployment
 
-If you run your own Scribase cluster instead of the hosted
-`api.scribase.com`, set the plugin's `api_base_url` config key to your
-gateway's base URL (e.g. `https://api.your-domain.com`). This is a plain
-URL, not a secret.
+Scribase's paid Enterprise plan can provision a dedicated deployment on
+your own cloud (talk to sales: `scribase.com/contact?topic=enterprise`). If
+your organization is on that plan, set the plugin's `api_base_url` config
+key to your dedicated gateway's base URL (e.g.
+`https://api.your-domain.com`) instead of the shared `api.scribase.com`.
+This is a plain URL, not a secret.
 
 ## Disclosure (Hermes plugin-catalog rule 13)
 
@@ -242,8 +244,8 @@ URL, not a secret.
   internals.
 - **Network calls:** only to the Scribase management API
   (`https://api.scribase.com` by default, or the operator's own
-  `api_base_url` for a self-hosted cluster). No other host is contacted and
-  no telemetry is sent anywhere.
+  `api_base_url` for an Enterprise dedicated deployment). No other host is
+  contacted and no telemetry is sent anywhere.
 - **Credentials:** the plugin stores no credentials of its own. It reads
   `SCRIBASE_API_KEY` exclusively through Hermes's secret scope
   (`agent.secret_scope.get_secret`), never from `os.environ` directly, a
