@@ -9,7 +9,11 @@ plugin's optional `api_base_url` config key for self-hosted Scribase
 clusters) and uses only the Python standard library — no third-party
 dependencies.
 
-Four tools, four endpoints:
+Every organization/project/environment id is checked by `validate_ids()`
+before it goes into a URL. `approval_request()` says which calls the
+plugin's `pre_tool_call` hook sends to Hermes's approval gate.
+
+Five tools:
 
 - `create_project` — `PUT .../projects/{id}` + `POST /v1/environments`,
   provisions real billable resources.
@@ -54,9 +58,13 @@ import json
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from typing import Any, Dict, Optional, Tuple
+
+# Kept in step with plugin.yaml's `version`; sent in the User-Agent.
+PLUGIN_VERSION = "1.4.0"
 
 _TIMEOUT = 20  # seconds per HTTP call
 _POLL_ATTEMPTS = 8
@@ -101,7 +109,7 @@ def _request(
         # reaches the control plane — reproduced live against production while
         # building the 2026-11-06 real-session demo. Any non-default string
         # clears it; this one just also identifies the client honestly.
-        "User-Agent": "scribase-hermes-plugin/1.2.1 (+https://github.com/caelum0x/scribase-hermes-plugin)",
+        "User-Agent": f"scribase-hermes-plugin/{PLUGIN_VERSION} (+https://github.com/caelum0x/scribase-hermes-plugin)",
     }
     if data is not None:
         headers["Content-Type"] = "application/json"
@@ -129,6 +137,52 @@ def _idempotency_key() -> str:
     return str(uuid.uuid4())
 
 
+# --- id validation -----------------------------------------------------------
+#
+# Every organization/project/environment id this plugin puts into a URL comes
+# from the model. Each one is checked here, in one place, before any URL is
+# built: an id containing `/`, `?`, `#`, `%`, `.` or whitespace could otherwise
+# change the route (e.g. send `scribase_query`'s SQL to the write-mode
+# `.../database/execute` route instead of the read-only `.../database/query`).
+# `fullmatch` (not `match` with `$`) so a trailing newline is rejected too.
+
+_ID_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}"
+_ID_RE = re.compile(_ID_PATTERN)
+
+
+def validate_ids(**ids: Optional[str]) -> Optional[Dict[str, Any]]:
+    """Checks each named id against ``^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$``.
+
+    Returns ``None`` when every id is valid, otherwise an error dict naming
+    the first invalid field. Callers check that required ids are present
+    first; every id that reaches here must be a non-empty valid id.
+    """
+    for field, value in ids.items():
+        if not isinstance(value, str) or not _ID_RE.fullmatch(value):
+            return {
+                "error": (
+                    f"{field} is not a valid id: it must be 1-63 characters, start with a "
+                    "letter or digit, and contain only letters, digits, '-' or '_'."
+                ),
+            }
+    return None
+
+
+def _path_segment(value: Any) -> str:
+    """Percent-encodes a server-supplied value (an operation id) before it is
+    put into a URL path, so it can only ever be one path segment."""
+    return urllib.parse.quote(str(value), safe="")
+
+
+def _flag(value: Any) -> bool:
+    """Reads a boolean tool argument the same way everywhere (the approval
+    hook and the handlers): only JSON ``true`` or the string ``"true"``
+    count as true. Anything else, including a missing value, is false."""
+    if value is True:
+        return True
+    return isinstance(value, str) and value.strip().lower() == "true"
+
+
 def _poll_operation(
     operation_id: str, organization_id: str, *, api_key: str, api_base: str
 ) -> Tuple[Optional[str], Dict[str, Any]]:
@@ -143,7 +197,7 @@ def _poll_operation(
     for _ in range(_POLL_ATTEMPTS):
         time.sleep(_POLL_INTERVAL)
         status, body = _request(
-            "GET", f"{api_base}/v1/operations/{operation_id}", api_key,
+            "GET", f"{api_base}/v1/operations/{_path_segment(operation_id)}", api_key,
             extra_headers={"X-Scribase-Organization-ID": organization_id},
         )
         if status == 200:
@@ -217,6 +271,9 @@ def create_project(args: Dict[str, Any], *, api_key: str, api_base: str) -> Dict
         return {"error": "organization_id is required (the existing Scribase org this project belongs to)."}
     if not project:
         return {"error": "project_id is required."}
+    id_error = validate_ids(organization_id=org, project_id=project, environment_id=environment)
+    if id_error:
+        return id_error
 
     # 1. Create (or confirm) the project — idempotent PUT.
     status, body = _request(
@@ -252,7 +309,9 @@ def create_project(args: Dict[str, Any], *, api_key: str, api_base: str) -> Dict
         return body
     if status != 202:
         return {"error": "failed to create environment", "status": status, "detail": body}
-    operation_id = body.get("id")
+    operation_id = body.get("id") if isinstance(body, dict) else None
+    if not operation_id:
+        return {"error": "environment create accepted but no operation id was returned", "detail": body}
 
     # 3. Poll the operation until it leaves pending/running/waiting_retry, bounded so an
     #    unattended run (cron, gateway) can never hang on this tool call (rule 12).
@@ -315,6 +374,9 @@ def lint_migration(args: Dict[str, Any], *, api_key: str, api_base: str) -> Dict
         return {"error": "environment_id is required."}
     if not up:
         return {"error": "up is required (the migration's forward SQL to lint)."}
+    id_error = validate_ids(organization_id=org, project_id=project, environment_id=environment)
+    if id_error:
+        return id_error
 
     migration: Dict[str, Any] = {
         "version": time.strftime("%Y%m%d%H%M%S", time.gmtime()),
@@ -371,6 +433,9 @@ def run_query(args: Dict[str, Any], *, api_key: str, api_base: str) -> Dict[str,
         return {"error": "environment_id is required."}
     if not query:
         return {"error": "query is required (a single read-only SQL statement)."}
+    id_error = validate_ids(organization_id=org, project_id=project, environment_id=environment)
+    if id_error:
+        return id_error
 
     body: Dict[str, Any] = {"query": query}
     limit = args.get("limit")
@@ -403,13 +468,14 @@ def branch_task(args: Dict[str, Any], *, api_key: str, api_base: str) -> Dict[st
       and API keys, same shape as `create_project`.
     - ``"promote"`` — three-way merges the branch's schema back into its
       parent via ``POST .../branches/merge``. The server applies the merge
-      only when it is conflict-free, or when ``force`` is set and the
-      organization has no MFA factor (an MFA-protected organization's API
-      key cannot answer the step-up challenge a forced merge requires —
-      the server rejects it with ``mfa_required`` rather than silently
-      skipping the check, and this client returns that rejection verbatim).
+      only when it is conflict-free; this client always sends
+      ``force: false``.
     - ``"discard"`` — deletes the branch outright via ``DELETE
-      .../environments/{env}``, instead of waiting for its TTL.
+      .../environments/{env}``, instead of waiting for its TTL, and only
+      when the environment's ``kind`` is ``"preview"``.
+
+    ``create``, ``discard`` and a non-dry-run ``promote`` reach this
+    function only after the user approves them (``approval_request``).
 
     No action ever touches the parent environment except an applied
     promote, and even that is a schema-only three-way merge the control
@@ -423,6 +489,9 @@ def branch_task(args: Dict[str, Any], *, api_key: str, api_base: str) -> Dict[st
         return {"error": "organization_id is required."}
     if not project:
         return {"error": "project_id is required."}
+    id_error = validate_ids(organization_id=org, project_id=project)
+    if id_error:
+        return id_error
 
     if action == "create":
         return _branch_create(args, org, project, api_key=api_key, api_base=api_base)
@@ -460,6 +529,9 @@ def _branch_create(
     except (TypeError, ValueError):
         return {"error": "ttl_hours must be an integer."}
 
+    id_error = validate_ids(environment_id=branch_id, base_environment_id=base)
+    if id_error:
+        return id_error
     if branch_id == base:
         return {"error": "a branch cannot be its own base environment."}
     if data_mode not in _VALID_DATA_MODES:
@@ -545,14 +617,21 @@ def _branch_promote(
     ``applied``/``clean``/``changes``/``conflicts``/``statements`` — rather
     than the simplified ``merged`` field the docs page's example shows,
     since the compiled server is what actually answers.
+
+    ``force`` is always sent as ``false``: the model cannot ask for a merge
+    that overrides conflicts. A conflicting merge comes back as
+    ``blocked_by_conflicts`` for a person to resolve. A non-dry-run promote
+    only runs after the user approves it (see ``approval_request``).
     """
     head = str(args.get("environment_id") or "").strip()
     base = str(args.get("base_environment_id") or "").strip() or _DEFAULT_ENVIRONMENT_ID
-    force = bool(args.get("force"))
-    dry_run = bool(args.get("dry_run"))
+    dry_run = _flag(args.get("dry_run"))
 
     if not head:
         return {"error": "environment_id is required (the branch to promote)."}
+    id_error = validate_ids(environment_id=head, base_environment_id=base)
+    if id_error:
+        return id_error
     if head == base:
         return {"error": "a branch cannot be promoted into itself."}
 
@@ -560,7 +639,8 @@ def _branch_promote(
         "POST",
         f"{api_base}/v1/organizations/{org}/projects/{project}/branches/merge",
         api_key,
-        body={"base": base, "head": head, "force": force, "dry_run": dry_run},
+        # "force" is always False here — never read from args.
+        body={"base": base, "head": head, "force": False, "dry_run": dry_run},
     )
     if status == 0:
         return body
@@ -606,13 +686,45 @@ def _branch_discard(
 ) -> Dict[str, Any]:
     """``discard``: deletes ``environment_id`` via ``DELETE
     .../environments/{env}`` instead of waiting for its TTL. Deletion is
-    permanent and unconditional — there is no confirmation step, matching
-    the real endpoint's own contract ("Deletion is permanent.", per
-    `docs.scribase.com/docs/api/environments`).
+    permanent ("Deletion is permanent.", per
+    `docs.scribase.com/docs/api/environments`), so two guards come first:
+
+    - the user approves the call (``approval_request`` asks Hermes for it
+      in the ``pre_tool_call`` hook), and
+    - this function reads the environment record (``GET
+      .../environments/{env}``) and refuses unless its ``kind`` is
+      ``"preview"``. A ``production`` or ``staging`` environment, or one
+      whose record can't be read, is never deleted by this tool.
     """
     branch_id = str(args.get("environment_id") or "").strip()
     if not branch_id:
         return {"error": "environment_id is required (the branch to discard)."}
+    id_error = validate_ids(environment_id=branch_id)
+    if id_error:
+        return id_error
+
+    status, record = _request(
+        "GET",
+        f"{api_base}/v1/organizations/{org}/projects/{project}/environments/{branch_id}",
+        api_key,
+    )
+    if status == 0:
+        return record
+    if status != 200 or not isinstance(record, dict):
+        return {
+            "error": "could not read the environment to confirm it is a preview branch; nothing was deleted",
+            "status": status, "detail": record,
+        }
+    kind = record.get("kind")
+    if kind != "preview":
+        return {
+            "error": (
+                f"refusing to discard {branch_id!r}: its kind is {kind!r}, and this tool only "
+                "deletes preview branches. Nothing was deleted."
+            ),
+            "environment_id": branch_id,
+            "kind": kind,
+        }
 
     status, body = _request(
         "DELETE",
@@ -708,10 +820,21 @@ def _sql_literal(value: str) -> str:
 
 
 def _ensure_memory_table(organization_id: str, project_id: str, environment_id: str, *, api_key: str, api_base: str):
-    """Idempotent DDL: creates the memory table, its scope index, and its
-    permissive RLS policy if (and only if) they do not already exist. Safe
-    to call on every `memory_task` invocation — every statement here is a
-    no-op on a project that already has them.
+    """Idempotent DDL: creates the memory table and its scope index if they
+    do not already exist, and keeps row level security on with no policy
+    that any client role can use. Safe to call on every `memory_task`
+    invocation — every statement here is a no-op on a project that is
+    already set up.
+
+    The only policy is ``hermes_agent_memories_service_role``, scoped
+    ``to service_role`` (and created only where that role exists). With RLS
+    on and no policy for them, ``anon``/``authenticated`` callers — anyone
+    holding the project's publishable/anon key — can read or write nothing.
+
+    Version 1.3.0 created ``hermes_agent_memories_service_all``, a role-less
+    ``for all using (true) with check (true)`` policy that applied to every
+    database role, anon included. This drops it on the next call in any
+    project that still has it.
     """
     ddl = (
         f"create table if not exists {_MEMORY_TABLE} ("
@@ -724,15 +847,17 @@ def _ensure_memory_table(organization_id: str, project_id: str, environment_id: 
         f"create index if not exists hermes_agent_memories_scope_idx "
         f"on {_MEMORY_TABLE} (scope, created_at desc); "
         f"alter table {_MEMORY_TABLE} enable row level security; "
+        f"drop policy if exists hermes_agent_memories_service_all on {_MEMORY_TABLE}; "
         "do $hermes_memory_policy$ "
         "begin "
-        "if not exists ("
+        "if exists (select 1 from pg_roles where rolname = 'service_role') "
+        "and not exists ("
         "  select 1 from pg_policies"
         "  where schemaname = 'public' and tablename = 'hermes_agent_memories'"
-        "    and policyname = 'hermes_agent_memories_service_all'"
+        "    and policyname = 'hermes_agent_memories_service_role'"
         ") then "
-        "  create policy hermes_agent_memories_service_all on "
-        f"  {_MEMORY_TABLE} for all using (true) with check (true); "
+        "  create policy hermes_agent_memories_service_role on "
+        f"  {_MEMORY_TABLE} for all to service_role using (true) with check (true); "
         "end if; "
         "end "
         "$hermes_memory_policy$;"
@@ -780,6 +905,9 @@ def memory_task(args: Dict[str, Any], *, api_key: str, api_base: str) -> Dict[st
         return {"error": "organization_id is required."}
     if not project:
         return {"error": "project_id is required."}
+    id_error = validate_ids(organization_id=org, project_id=project, environment_id=environment)
+    if id_error:
+        return id_error
 
     scope = str(args.get("scope") or "default").strip() or "default"
     if len(scope) > _MEMORY_SCOPE_MAX_LEN:
@@ -894,3 +1022,89 @@ def memory_task(args: Dict[str, Any], *, api_key: str, api_base: str) -> Dict[st
         "row_count": body.get("row_count"),
         "truncated": body.get("truncated"),
     }
+
+
+# --- approval ---------------------------------------------------------------
+#
+# Used by the plugin's `pre_tool_call` hook (see `__init__.py`). Returns the
+# approval prompt for each call that creates billable resources or changes or
+# deletes an existing environment, so Hermes asks the user before the handler
+# runs. Hermes fails closed: a denied, timed-out or failed approval blocks the
+# call, and an unattended run (cron, gateway) with nobody to ask is blocked.
+# The arguments are read with the same rules the handlers use (`_flag` for
+# booleans, `.strip().lower()` for `action`), so what the user approves is
+# what runs.
+
+
+def _describe_target(args: Dict[str, Any], env_key: str = "environment_id", default_env: str = "") -> str:
+    org = str(args.get("organization_id") or "").strip() or "?"
+    project = str(args.get("project_id") or "").strip() or "?"
+    env = str(args.get(env_key) or "").strip() or default_env
+    target = f"{org}/{project}"
+    return f"{target}/{env}" if env else target
+
+
+def approval_request(tool_name: str, args: Dict[str, Any]) -> Optional[Tuple[str, str]]:
+    """Returns ``(message, rule_key)`` when ``tool_name`` called with ``args``
+    needs the user's approval, else ``None``.
+
+    Needs approval:
+
+    - ``scribase_create_project`` (always: creates billable resources and
+      returns the new environment's keys into the conversation),
+    - ``scribase_branch_task`` with ``action="create"`` (a billable
+      environment), ``action="discard"`` (permanent delete) or a
+      ``action="promote"`` that is not a dry run (changes the parent's
+      schema).
+
+    An unknown or missing ``action`` on ``scribase_branch_task`` also asks,
+    so a malformed call never slips past (the handler rejects it anyway).
+    Read-only tools, lint, dry-run promotes and memory calls never ask.
+    """
+    if not isinstance(args, dict):
+        args = {}
+
+    if tool_name == "scribase_create_project":
+        target = _describe_target(args, default_env=_DEFAULT_ENVIRONMENT_ID)
+        return (
+            f"Create a new Scribase project and environment at {target}? This provisions "
+            "billable resources in your Scribase organization and returns the new "
+            "environment's connection string and API keys into this conversation.",
+            "scribase_create_project",
+        )
+
+    if tool_name != "scribase_branch_task":
+        return None
+
+    action = str(args.get("action") or "").strip().lower()
+    base = str(args.get("base_environment_id") or "").strip() or _DEFAULT_ENVIRONMENT_ID
+
+    if action == "create":
+        target = _describe_target(args, default_env="(auto-named branch)")
+        return (
+            f"Create a Scribase branch {target} from {base!r}? This provisions a billable "
+            "environment (it self-deletes after its TTL) and returns its connection string "
+            "and API keys into this conversation.",
+            "scribase_branch_task:create",
+        )
+    if action == "discard":
+        target = _describe_target(args)
+        return (
+            f"Permanently delete the Scribase branch {target} and its data? The tool only "
+            "deletes preview branches and refuses anything else.",
+            "scribase_branch_task:discard",
+        )
+    if action == "promote":
+        if _flag(args.get("dry_run")):
+            return None
+        target = _describe_target(args)
+        return (
+            f"Merge the schema of Scribase branch {target} into {base!r}? This changes the "
+            f"schema of {base!r}. Conflicts are never overridden: a conflicting merge is "
+            "refused and nothing is applied.",
+            "scribase_branch_task:promote",
+        )
+    return (
+        f"Run scribase_branch_task with action={action!r}?",
+        "scribase_branch_task",
+    )

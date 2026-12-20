@@ -11,8 +11,10 @@ SCRIBASE_CREATE_PROJECT = {
         "Postgres connection URI and the environment's anon/service-role API "
         "keys. Use this when a user wants a real Postgres database plus a "
         "REST/Auth/Storage/Realtime API for an app and doesn't want to set "
-        "up a database by hand. Requires an existing Scribase organization "
-        "id and an organization API key configured as SCRIBASE_API_KEY."
+        "up a database by hand. Hermes asks the user to approve each call "
+        "before it runs, because it creates billable resources. Requires an "
+        "existing Scribase organization id and an organization API key "
+        "configured as SCRIBASE_API_KEY."
     ),
     "parameters": {
         "type": "object",
@@ -21,15 +23,16 @@ SCRIBASE_CREATE_PROJECT = {
                 "type": "string",
                 "description": (
                     "The Scribase organization this project belongs to "
-                    "(lowercase alphanumeric + hyphens, 2-64 chars). The "
-                    "organization must already exist."
+                    "(letters, digits, '-' or '_', 1-63 chars, starting with "
+                    "a letter or digit). The organization must already exist."
                 ),
             },
             "project_id": {
                 "type": "string",
                 "description": (
                     "A new, unique project id within the organization "
-                    "(lowercase alphanumeric + hyphens, 2-64 chars)."
+                    "(letters, digits, '-' or '_', 1-63 chars, starting with "
+                    "a letter or digit)."
                 ),
             },
             "environment_id": {
@@ -120,12 +123,13 @@ SCRIBASE_BRANCH_TASK = {
         "data without any chance of touching the real database. When the task "
         "is done, call this again with action='promote' to three-way merge "
         "the branch's schema changes back into its parent (the control plane "
-        "refuses the merge if there are unresolved conflicts, unless "
-        "force=true — which itself is refused for an MFA-protected "
-        "organization, since a forced merge needs an interactive step-up this "
-        "tool cannot answer), or action='discard' to delete the branch outright "
-        "when the task failed or was just exploration. A branch always carries "
-        "a short TTL (default 4h, max 24h) and self-deletes even if nothing "
+        "refuses the merge if there are unresolved conflicts; this tool never "
+        "forces a merge), or action='discard' to delete the branch outright "
+        "when the task failed or was just exploration. discard only deletes "
+        "preview branches and refuses production or staging environments. "
+        "Hermes asks the user to approve create, discard and any promote "
+        "that is not a dry run before it runs. A branch always carries a "
+        "short TTL (default 4h, max 24h) and self-deletes even if nothing "
         "ever calls discard. Requires an existing Scribase organization and "
         "project, and an organization API key configured as SCRIBASE_API_KEY."
     ),
@@ -156,7 +160,8 @@ SCRIBASE_BRANCH_TASK = {
                     "For action='create': an optional name for the new branch "
                     "(auto-generated like 'agent-ab12cd34' if omitted). For "
                     "action='promote' or action='discard': required — the "
-                    "existing branch to act on."
+                    "existing branch to act on (discard only accepts a "
+                    "preview branch)."
                 ),
             },
             "base_environment_id": {
@@ -191,23 +196,12 @@ SCRIBASE_BRANCH_TASK = {
                     "pool). Defaults to 4."
                 ),
             },
-            "force": {
-                "type": "boolean",
-                "description": (
-                    "Only used by action='promote'. If true, the branch's "
-                    "schema wins every conflict instead of the merge failing "
-                    "on the first one. Refused by the server with "
-                    "'mfa_required' for an organization that has multi-factor "
-                    "authentication enabled, since a forced merge needs an "
-                    "interactive step-up code. Defaults to false."
-                ),
-            },
             "dry_run": {
                 "type": "boolean",
                 "description": (
                     "Only used by action='promote'. If true, plans the merge "
                     "and reports its changes/conflicts without applying "
-                    "anything. Defaults to false."
+                    "anything, and needs no approval. Defaults to false."
                 ),
             },
         },
@@ -282,8 +276,9 @@ SCRIBASE_MEMORY_TASK = {
         "(case-insensitive). action='forget' deletes exactly one memory by "
         "the id a prior store returned — there is no 'forget everything' "
         "action, so one bad call can never wipe a whole scope. The backing "
-        "table is created automatically (with row-level security enabled) "
-        "the first time this is called with action='store' in a project; "
+        "table is created automatically (with row-level security enabled "
+        "and no policy for client roles, so the project's anon/publishable "
+        "key cannot read or write it) the first time this is called with action='store' in a project; "
         "nothing needs to be set up by hand first. Requires an existing "
         "Scribase organization and project, and an organization API key "
         "configured as SCRIBASE_API_KEY."

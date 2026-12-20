@@ -15,7 +15,9 @@ be linked from once it's live on X.
 
 ## What it does
 
-Registers five tools, no hooks, no middleware, no CLI/slash commands:
+Registers five tools and one `pre_tool_call` hook (it asks you before the
+billable and destructive calls listed under "Approval" below), no
+middleware, no CLI/slash commands:
 
 ### `scribase_create_project`
 
@@ -118,12 +120,15 @@ One tool, three actions:
   preview environments.
 - **`promote`** — three-way merges the branch's schema changes back into
   its parent. The control plane itself refuses the merge if there are
-  unresolved conflicts, unless `force: true` — and it refuses *that* too on
-  an MFA-protected organization, since a forced merge needs an interactive
-  step-up code this tool has no way to answer. Either way the real server
-  decision comes back verbatim, not something this plugin invented.
+  unresolved conflicts, and this tool never forces one: `force` is always
+  sent as `false` and is not a tool argument. A conflicting merge comes back
+  as `"status": "blocked_by_conflicts"` for a person to resolve. Pass
+  `dry_run: true` to see the plan without applying anything.
 - **`discard`** — deletes the branch immediately instead of waiting for
-  its TTL. Permanent, matching the real endpoint's own contract.
+  its TTL. Permanent, matching the real endpoint's own contract. Before
+  deleting, the tool reads the environment record and refuses unless its
+  `kind` is `preview`, so it can never delete a `production` or `staging`
+  environment (or one whose record it can't read).
 
 **Example call (create):**
 ```json
@@ -165,7 +170,10 @@ user's own Scribase project, not the model's own context window. One tool,
 four actions: `store`, `recall`, `search`, `forget`. The backing table
 (`public.hermes_agent_memories`, row-level security enabled) is created
 automatically the first time `store` is called in a project; nothing needs
-to be set up by hand first. An optional `scope` namespaces memories (one
+to be set up by hand first. Its only policy is scoped `to service_role`, so
+a client holding the project's anon/publishable key can neither read nor
+write it. (1.3.0 created a policy with no role, which applied to every role;
+1.4.0 drops it the next time `store` runs in a project that has it.) An optional `scope` namespaces memories (one
 scope per end user or per conversation) so more than one can share a
 project without reading each other's.
 
@@ -239,9 +247,21 @@ This is a plain URL, not a secret.
 
 ## Disclosure (Hermes plugin-catalog rule 13)
 
-- **Hermes surfaces used:** `ctx.register_tool` only. No hooks, no
-  middleware, no CLI/slash commands, no runtime overrides of Hermes
-  internals.
+- **Hermes surfaces used:** `ctx.register_tool` and one `pre_tool_call`
+  hook. The hook only returns an `approve` directive for the calls listed
+  under "Approval" below, which sends them to Hermes's own approval gate;
+  it never auto-approves, never blocks or rewrites another tool, and returns
+  nothing for every other call. No middleware, no CLI/slash commands, no
+  runtime overrides of Hermes internals.
+- **Approval:** Hermes asks you before each of these runs:
+  `scribase_create_project`; `scribase_branch_task` with `action="create"`,
+  `action="discard"`, or `action="promote"` unless `dry_run` is `true`.
+  A denied or timed-out approval blocks the call, and an unattended run
+  (cron, messaging gateway) with nobody to ask is blocked too.
+- **Input validation:** every `organization_id`, `project_id`,
+  `environment_id` and `base_environment_id` must match
+  `^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$` before any URL is built from it, so
+  an id can never change which API route a call reaches.
 - **Network calls:** only to the Scribase management API
   (`https://api.scribase.com` by default, or the operator's own
   `api_base_url` for an Enterprise dedicated deployment). No other host is
@@ -252,8 +272,9 @@ This is a plain URL, not a secret.
   `.env` file, or any other local store.
 - **Side effects:**
   - `scribase_create_project` creates real, billable resources in the
-    user's Scribase organization (a project and a Postgres environment). It
-    does not delete, suspend, or modify anything that already exists.
+    user's Scribase organization (a project and a Postgres environment),
+    after the user approves it. It does not delete, suspend, or modify
+    anything that already exists.
   - `scribase_lint_migration` has no side effects: `apply` is always sent
     as `false`, so the control plane only ever parses and lints the
     submitted SQL — it never opens a session against the tenant database.
@@ -267,16 +288,16 @@ This is a plain URL, not a secret.
     `scribase_create_project` — including that its connection string and
     API keys are returned into the conversation. `action="promote"` is the
     only action in this plugin that can change an *existing* environment
-    (the parent): it applies a real schema merge, but only when the control
-    plane's own three-way merge plan is conflict-free, or when `force` is
-    set *and* the organization has no MFA factor (an MFA-protected
-    organization's API key cannot satisfy the step-up challenge a forced
-    merge requires, and the server rejects it outright rather than this
-    plugin silently skipping the check). `action="discard"` permanently
-    deletes the branch and its data.
+    (the parent): after the user approves it, it applies a real schema
+    merge, but only when the control plane's own three-way merge plan is
+    conflict-free; it never forces a merge. `action="discard"` permanently
+    deletes the branch and its data, after the user approves it, and only
+    if the environment's `kind` is `preview`.
   - `scribase_memory_task` with `action="store"` creates a new table
     (`hermes_agent_memories`) in the project the first time it is called
-    there, and inserts one row per call thereafter. `action="forget"`
+    there (RLS on, one policy scoped `to service_role`; it also drops the
+    role-less policy 1.3.0 created, if present), and inserts one row per
+    call thereafter. `action="forget"`
     deletes exactly one row by id. `action="recall"`/`action="search"` only
     read. No action in this tool can touch any table other than
     `hermes_agent_memories`, and `forget` can only ever delete the single
@@ -297,6 +318,15 @@ This is a plain URL, not a secret.
 ## Dependencies
 
 None beyond the Python standard library (`urllib`, `json`, `uuid`, `time`).
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+Standard library only; every HTTP call is faked, so the tests need no
+network and no Scribase account.
 
 ## License
 
