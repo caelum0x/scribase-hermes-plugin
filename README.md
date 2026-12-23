@@ -4,7 +4,8 @@
 
 Scribase is Postgres-as-a-service with a Supabase-API-compatible REST/Auth/
 Storage/Realtime/Functions surface. This plugin is a thin, zero-dependency
-client (stdlib `urllib` only) that calls only `api.scribase.com`.
+client (the Python standard library plus Hermes's own helpers) that calls only
+`api.scribase.com`.
 
 ▶️ **Demo video:** a 29s code-rendered terminal recreation of real captured
 output (validator run, real lint-engine findings, two live production
@@ -26,9 +27,10 @@ middleware, no CLI/slash commands:
 3. Polls until the environment finishes provisioning (bounded: it returns a
    `"status": "provisioning"` result with the operation id instead of
    hanging forever if it isn't ready yet — see "Disclosure" below).
-4. Returns the new environment's Postgres connection URI and its API keys
-   (`anon_key`, `service_role_key`, `publishable_key`, `secret_key`,
-   `api_url`).
+4. Saves the new environment's Postgres connection URI and its API keys
+   (`anon_key`, `service_role_key`, `publishable_key`, `secret_key`) to a
+   private file, and returns only the file's path and the `api_url`. See
+   "Where credentials go" below.
 
 **Example call:**
 ```json
@@ -39,11 +41,31 @@ middleware, no CLI/slash commands:
 {
   "organization_id": "acme", "project_id": "store", "environment_id": "production",
   "region": "eu-frankfurt", "status": "ready",
-  "api_url": "https://store.api.scribase.com", "anon_key": "sb_anon_...",
-  "publishable_key": "sb_publishable_...", "service_role_key": "sb_secret_...",
-  "secret_key": "sb_secret_...", "connection_uri": "postgresql://postgres:...@db.store.scribase.com:5432/postgres"
+  "api_url": "https://store.api.scribase.com",
+  "credentials_file": "/home/you/.hermes/plugin-data/scribase/credentials/acme/store/production.json",
+  "credentials_saved": ["anon_key", "connection_uri", "publishable_key", "secret_key", "service_role_key"],
+  "credentials_note": "The API keys and database URL are in credentials_file, ..."
 }
 ```
+
+#### Where credentials go
+
+A tool result is sent to your model provider and stays in the chat history,
+so this plugin never puts an API key or a database URL in one. For each
+environment it creates, they are written to
+
+```
+<hermes home>/plugin-data/scribase/credentials/<organization>/<project>/<environment>.json
+```
+
+with file mode `0600` in folders with mode `0700` (on Windows, the folder's
+own permissions apply). Open the file yourself, or point your app at it. If
+the folder can't be written, the call stops before anything is created on
+Scribase. If the credentials can't be read or saved afterwards, the result
+says so; the keys are also on the environment's **API keys** page in the
+Scribase console. A `discard` that finishes removes the branch's file; a
+branch that expires by TTL leaves its file behind, holding credentials for a
+database that no longer exists. Deleting any of these files is safe.
 
 ### `scribase_lint_migration`
 
@@ -142,9 +164,10 @@ One tool, three actions:
 {
   "organization_id": "acme", "project_id": "store", "environment_id": "agent-7f3a9c21",
   "base_environment_id": "production", "data_mode": "snapshot", "ttl_hours": 2,
-  "region": "eu-frankfurt", "status": "ready",
-  "connection_uri": "postgresql://postgres:...@db.agent-7f3a9c21.scribase.com:5432/postgres",
-  "api_url": "...", "anon_key": "...", "service_role_key": "...",
+  "region": "eu-frankfurt", "status": "ready", "api_url": "...",
+  "credentials_file": "/home/you/.hermes/plugin-data/scribase/credentials/acme/store/agent-7f3a9c21.json",
+  "credentials_saved": ["anon_key", "connection_uri", "publishable_key", "secret_key", "service_role_key"],
+  "credentials_note": "The API keys and database URL are in credentials_file, ...",
   "next_step": "When the task is done, call this tool again with action='promote' to merge this branch's schema back into 'production', or action='discard' to delete it immediately. Otherwise it self-deletes in 2h."
 }
 ```
@@ -243,7 +266,9 @@ your own cloud (talk to sales: `scribase.com/contact?topic=enterprise`). If
 your organization is on that plan, set the plugin's `api_base_url` config
 key to your dedicated gateway's base URL (e.g.
 `https://api.your-domain.com`) instead of the shared `api.scribase.com`.
-This is a plain URL, not a secret.
+This is a plain URL, not a secret. It must start with `https://`; plain
+`http://` is accepted only for `localhost` or a loopback address, so your API
+key is never sent unencrypted.
 
 ## Disclosure (Hermes plugin-catalog rule 13)
 
@@ -264,17 +289,23 @@ This is a plain URL, not a secret.
   an id can never change which API route a call reaches.
 - **Network calls:** only to the Scribase management API
   (`https://api.scribase.com` by default, or the operator's own
-  `api_base_url` for an Enterprise dedicated deployment). No other host is
-  contacted and no telemetry is sent anywhere.
-- **Credentials:** the plugin stores no credentials of its own. It reads
-  `SCRIBASE_API_KEY` exclusively through Hermes's secret scope
-  (`agent.secret_scope.get_secret`), never from `os.environ` directly, a
-  `.env` file, or any other local store.
+  `api_base_url` for an Enterprise dedicated deployment), over `https://`
+  unless `api_base_url` points at this computer. The plugin never follows a
+  redirect, so your API key can't be carried to another host. No other host
+  is contacted and no telemetry is sent anywhere.
+- **Credentials:** it reads `SCRIBASE_API_KEY` exclusively through Hermes's
+  secret scope (`agent.secret_scope.get_secret`), never from `os.environ`
+  directly, a `.env` file, or any other local store, and never writes that key
+  anywhere. **Stored credentials:** the API keys and database URL of each
+  environment it creates are saved to a private file in the plugin's data
+  folder (see "Where credentials go" above) and are never returned into the
+  conversation.
 - **Side effects:**
   - `scribase_create_project` creates real, billable resources in the
     user's Scribase organization (a project and a Postgres environment),
-    after the user approves it. It does not delete, suspend, or modify
-    anything that already exists.
+    after the user approves it, and writes that environment's credentials
+    file. It does not delete, suspend, or modify anything that already
+    exists on Scribase.
   - `scribase_lint_migration` has no side effects: `apply` is always sent
     as `false`, so the control plane only ever parses and lints the
     submitted SQL — it never opens a session against the tenant database.
@@ -285,14 +316,14 @@ This is a plain URL, not a secret.
     plane itself.
   - `scribase_branch_task` with `action="create"` creates another real,
     billable environment (a copy-on-write branch), same disclosure as
-    `scribase_create_project` — including that its connection string and
-    API keys are returned into the conversation. `action="promote"` is the
-    only action in this plugin that can change an *existing* environment
-    (the parent): after the user approves it, it applies a real schema
-    merge, but only when the control plane's own three-way merge plan is
+    `scribase_create_project`, including the credentials file it writes.
+    `action="promote"` is the only action in this plugin that can change an
+    *existing* environment (the parent): after the user approves it, it
+    applies a real schema merge, but only when the control plane's own three-way merge plan is
     conflict-free; it never forces a merge. `action="discard"` permanently
     deletes the branch and its data, after the user approves it, and only
-    if the environment's `kind` is `preview`.
+    if the environment's `kind` is `preview`; it also removes that branch's
+    local credentials file.
   - `scribase_memory_task` with `action="store"` creates a new table
     (`hermes_agent_memories`) in the project the first time it is called
     there (RLS on, one policy scoped `to service_role`; it also drops the
@@ -317,7 +348,9 @@ This is a plain URL, not a secret.
 
 ## Dependencies
 
-None beyond the Python standard library (`urllib`, `json`, `uuid`, `time`).
+No third-party packages: the Python standard library, plus Hermes's documented
+plugin helpers (`agent.secret_scope`, `plugins.plugin_storage`,
+`utils.atomic_json_write`). Needs Hermes 0.22.0 or newer.
 
 ## Tests
 
@@ -325,8 +358,10 @@ None beyond the Python standard library (`urllib`, `json`, `uuid`, `time`).
 python3 -m unittest discover -s tests
 ```
 
-Standard library only; every HTTP call is faked, so the tests need no
-network and no Scribase account.
+Standard library only. The Scribase API is faked and the redirect tests use
+local servers, so the tests need no internet and no Scribase account. Run from
+a Hermes checkout's environment (`PYTHONPATH=/path/to/hermes-agent`), they use
+Hermes's real helpers; without Hermes, small stand-ins are used.
 
 ## License
 

@@ -1,18 +1,31 @@
-"""Tests for the 1.4.0 fixes asked for in the Hermes plugin-catalog review:
-id validation before any URL is built, approval for billable and destructive
-calls, discard limited to preview branches, no forced merges, and a memory
-table policy scoped to service_role.
+"""Tests for the fixes asked for in the Hermes plugin-catalog reviews.
 
-Standard library only: `python -m unittest discover -s tests`. No network:
-every HTTP call goes through a fake `_request`.
+1.4.0: id validation before any URL is built, approval for billable and
+destructive calls, discard limited to preview branches, no forced merges, and
+a memory table policy scoped to service_role.
+1.5.0: a request carrying the API key never follows a redirect, new credentials
+go to a private file and never into a tool result, and `api_base_url` must be
+https except on this computer.
+
+Standard library only: `python -m unittest discover -s tests`. No internet:
+HTTP calls go through a fake `_request` or to local test servers. With a Hermes
+checkout on PYTHONPATH the plugin runs on Hermes's real helpers; without one,
+small stand-ins are used.
 """
 
 from __future__ import annotations
 
+import contextlib
+import http.server
 import importlib.util
+import json
+import os
 import pathlib
 import re
+import stat
 import sys
+import tempfile
+import threading
 import types
 import unittest
 from unittest import mock
@@ -21,14 +34,45 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 PKG = "scribase_plugin_under_test"
 
 
+try:
+    import agent.secret_scope  # noqa: F401
+    import plugins.plugin_storage  # noqa: F401
+    import utils  # noqa: F401
+    REAL_HERMES = True
+except ImportError:
+    REAL_HERMES = False
+
+
+def _stub_hermes():
+    """Stand-ins for the Hermes helpers the plugin imports."""
+    def module(name, **attrs):
+        mod = types.ModuleType(name)
+        vars(mod).update(attrs)
+        sys.modules[name] = mod
+        parent, _, child = name.rpartition(".")
+        if parent:
+            setattr(sys.modules[parent], child, mod)
+
+    def plugin_data_dir(name):
+        path = pathlib.Path(os.environ["HERMES_HOME"]) / "plugin-data" / name
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def atomic_json_write(path, data, *, mode=None):
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode or 0o666)
+        with os.fdopen(fd, "w") as handle:
+            json.dump(data, handle)
+
+    module("agent")
+    module("agent.secret_scope", get_secret=lambda name: "test-key")
+    module("plugins")
+    module("plugins.plugin_storage", plugin_data_dir=plugin_data_dir)
+    module("utils", atomic_json_write=atomic_json_write)
+
+
 def _load_plugin():
-    # `__init__.py` imports Hermes's secret scope; stub it so the package
-    # imports outside Hermes.
-    agent = sys.modules.setdefault("agent", types.ModuleType("agent"))
-    scope = types.ModuleType("agent.secret_scope")
-    scope.get_secret = lambda name: "test-key"
-    sys.modules["agent.secret_scope"] = scope
-    agent.secret_scope = scope
+    if not REAL_HERMES:
+        _stub_hermes()
     spec = importlib.util.spec_from_file_location(
         PKG, ROOT / "__init__.py", submodule_search_locations=[str(ROOT)]
     )
@@ -37,6 +81,10 @@ def _load_plugin():
     spec.loader.exec_module(module)
     return module
 
+
+_home = tempfile.TemporaryDirectory()  # never the user's real Hermes home
+os.environ["HERMES_HOME"] = _home.name
+unittest.addModuleCleanup(_home.cleanup)
 
 plugin = _load_plugin()
 tools = sys.modules[f"{PKG}.tools"]
@@ -227,6 +275,12 @@ class ApprovalTests(unittest.TestCase):
         message, _ = self.ask("scribase_branch_task", action="discard", environment_id="agent-9")
         self.assertIn("acme/store/agent-9", message)
 
+    def test_messages_say_where_credentials_go(self):
+        for message, _ in (self.ask("scribase_create_project"),
+                           self.ask("scribase_branch_task", action="create")):
+            self.assertIn("private file", message)
+            self.assertIn("not shown in this conversation", message)
+
 
 class RegistrationTests(unittest.TestCase):
     def _register(self):
@@ -267,6 +321,175 @@ class RegistrationTests(unittest.TestCase):
         self.assertIn("provides_hooks:\n  - pre_tool_call\n", manifest)
 
 
+SECRETS = {
+    "anon_key": "sb_anon_AAA", "publishable_key": "sb_publishable_BBB",
+    "service_role_key": "sb_secret_CCC", "secret_key": "sb_secret_DDD",
+}
+DB_URL = "postgresql://postgres:EEE@db.store.example.test:5432/postgres"
+
+
+class CredentialTests(unittest.TestCase):
+    """The new environment's keys and database URL only ever reach the file."""
+
+    project_args = {"organization_id": "acme", "project_id": "store"}
+    branch_args = {**project_args, "action": "create", "environment_id": "agent-1"}
+
+    def setUp(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        patcher = mock.patch.dict(os.environ, {"HERMES_HOME": home.name})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.home = pathlib.Path(home.name)
+        # A common umask, so the modes checked below come from the plugin.
+        self.addCleanup(os.umask, os.umask(0o022))
+
+    def api(self, *access, project):
+        first = [(201, {})] if project else []
+        return FakeApi(*first, (202, {"id": "op-1"}), (200, {"state": "succeeded"}), *access)
+
+    def good(self, project):
+        return self.api((200, {"api_url": "https://store.example.test", **SECRETS}),
+                        (200, {"connection_uri": DB_URL}), project=project)
+
+    def assert_no_secret(self, result):
+        text = json.dumps(result)
+        for secret in (*SECRETS.values(), DB_URL, "EEE"):
+            self.assertNotIn(secret, text)
+
+    def test_saved_to_private_file_only(self):
+        for fn, args, env in ((tools.create_project, self.project_args, "production"),
+                              (tools.branch_task, self.branch_args, "agent-1")):
+            with self.subTest(fn=fn.__name__):
+                result = run(fn, args, self.good(fn is tools.create_project))
+                self.assertEqual(result["status"], "ready")
+                self.assertNotIn("warning", result)
+                self.assertEqual(result["api_url"], "https://store.example.test")
+                self.assert_no_secret(result)
+                path = pathlib.Path(result["credentials_file"])
+                self.assertEqual(path, self.home / "plugin-data/scribase/credentials/acme/store" / f"{env}.json")
+                saved = json.loads(path.read_text())
+                self.assertEqual({k: saved[k] for k in SECRETS}, SECRETS)
+                self.assertEqual(saved["connection_uri"], DB_URL)
+                if os.name == "posix":
+                    self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                    for folder in list(path.parents)[:3]:
+                        self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700, folder)
+
+    def test_unreadable_keys_or_url_do_not_leak(self):
+        result = run(tools.create_project, self.project_args,
+                     self.api((500, {"error": "x", **SECRETS}), project=True))
+        self.assertIn("warning", result)
+        self.assertNotIn("credentials_file", result)
+        self.assert_no_secret(result)
+        result = run(tools.create_project, self.project_args,
+                     self.api((200, SECRETS), (500, {"connection_uri": DB_URL}), project=True))
+        self.assertIn("database URL", result["warning"])
+        self.assertNotIn("connection_uri", result["credentials_saved"])
+        self.assert_no_secret(result)
+
+    def test_failed_save_does_not_leak(self):
+        with mock.patch.object(tools, "atomic_json_write", side_effect=OSError(28, "No space left on device")):
+            result = run(tools.create_project, self.project_args, self.good(True))
+        self.assertIn("could not be saved", result["warning"])
+        self.assertNotIn("credentials_file", result)
+        self.assert_no_secret(result)
+
+    def test_nothing_created_when_folder_is_unwritable(self):
+        for fn, args in ((tools.create_project, self.project_args), (tools.branch_task, self.branch_args)):
+            api = FakeApi()
+            with mock.patch.object(tools, "plugin_data_dir", side_effect=PermissionError(13, "Permission denied")):
+                result = run(fn, args, api)
+            self.assertIn("nothing was created", result["error"])
+            self.assertEqual(api.calls, [])
+
+    def test_discard_removes_the_file(self):
+        path = pathlib.Path(run(tools.branch_task, self.branch_args, self.good(False))["credentials_file"])
+        self.assertTrue(path.exists())
+        run(tools.branch_task, {**self.branch_args, "action": "discard"},
+            FakeApi((200, {"kind": "preview"}), (202, {"id": "op-2"}), (200, {"state": "succeeded"})))
+        self.assertFalse(path.exists())
+
+
+class ApiBaseTests(unittest.TestCase):
+    def test_https_or_this_computer(self):
+        for good in ("https://api.scribase.com", "https://api.your-domain.com:8443/x", "http://localhost:8080",
+                     "http://127.0.0.1", "http://127.8.0.1:1", "http://[::1]:9000"):
+            self.assertIsNone(tools.check_api_base(good), good)
+        for bad in ("http://api.scribase.com", "http://10.0.0.5", "http://localhost.evil.test",
+                    "http://localhost@evil.test", "http://127.0.0.1.evil.test", "ftp://localhost",
+                    "api.scribase.com", "https://", "", "http://[::1"):
+            self.assertIsNotNone(tools.check_api_base(bad), bad)
+
+    def test_handler_sends_nothing_to_a_refused_base(self):
+        ctx = mock.Mock()
+        ctx.get_config.return_value = "http://api.example.test"
+        api = FakeApi()
+        handler = plugin._make_handler(ctx, "scribase_query", tools.run_query)
+        with mock.patch.object(tools, "_request", api), mock.patch.object(plugin, "get_secret", lambda name: "k"):
+            result = json.loads(handler({"organization_id": "acme", "project_id": "store",
+                                         "environment_id": "production", "query": "select 1"}))
+        self.assertIn("https://", result["error"])
+        self.assertEqual(api.calls, [])
+
+
+@contextlib.contextmanager
+def _server(answer):
+    """A local HTTP server; yields (base URL, list of Authorization headers seen)."""
+    seen = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append(self.headers.get("Authorization"))
+            status, headers, body = answer(self.path)
+            self.send_response(status)
+            for name, value in headers.items():
+                self.send_header(name, value)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            self.do_GET()
+
+        do_DELETE = do_GET
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}", seen
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+class RedirectTests(unittest.TestCase):
+    """Real requests to local servers that really redirect."""
+
+    def test_redirect_is_never_followed(self):
+        for method, body in (("GET", None), ("POST", {"query": "select 1"}), ("DELETE", None)):
+            for code in (301, 302, 303, 307, 308):
+                with self.subTest(method=method, code=code), \
+                        _server(lambda path: (200, {}, b"{}")) as (other, other_seen), \
+                        _server(lambda path: (code, {"Location": f"{other}/x"}, b"")) as (api, api_seen):
+                    status, result = tools._request(method, f"{api}/v1/x", "org-key", body)
+                    self.assertEqual(status, code)
+                    self.assertIn("redirect", result["error"])
+                    self.assertEqual(api_seen, ["Bearer org-key"])
+                    self.assertEqual(other_seen, [])
+
+    def test_local_http_skips_the_proxy(self):
+        with _server(lambda path: (200, {}, b"{}")) as (proxy, proxy_seen), \
+                _server(lambda path: (200, {}, b'{"ok": true}')) as (api, api_seen), \
+                mock.patch.dict(os.environ, {"http_proxy": proxy, "no_proxy": ""}):
+            self.assertEqual(tools._request("GET", f"{api}/v1/x", "org-key"), (200, {"ok": True}))
+        self.assertEqual((proxy_seen, api_seen), ([], ["Bearer org-key"]))
+
+
 class VersionTests(unittest.TestCase):
     def test_user_agent_matches_manifest(self):
         manifest = (ROOT / "plugin.yaml").read_text()
@@ -280,11 +503,11 @@ class VersionTests(unittest.TestCase):
             def __enter__(self): return self
             def __exit__(self, *a): return False
 
-        def fake_urlopen(req, timeout):
+        def fake_open(req):
             seen["ua"] = req.get_header("User-agent")
             return Resp()
 
-        with mock.patch.object(tools.urllib.request, "urlopen", fake_urlopen):
+        with mock.patch.object(tools, "_open", fake_open):
             tools._request("GET", f"{API}/v1/x", "k")
         self.assertIn(f"scribase-hermes-plugin/{version} ", seen["ua"])
 

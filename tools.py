@@ -6,8 +6,15 @@ handler) is responsible for the handler contract (always return a JSON
 string, success or error alike). This module makes network calls only to
 `api_base` (default `https://api.scribase.com`, overridable via the
 plugin's optional `api_base_url` config key for self-hosted Scribase
-clusters) and uses only the Python standard library — no third-party
-dependencies.
+clusters) and uses only the Python standard library and Hermes's own
+helpers — no third-party dependencies.
+
+No request follows a redirect (`_open`): urllib would repeat the
+`Authorization` header to wherever the redirect points, another host included.
+
+A new environment's API keys and database URL are never part of a tool
+result: `_save_environment_access()` writes them to a private file (0600) in
+the plugin's data folder and the result only says where that file is.
 
 Every organization/project/environment id is checked by `validate_ids()`
 before it goes into a URL. `approval_request()` says which calls the
@@ -54,6 +61,7 @@ Five tools:
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import time
@@ -61,10 +69,16 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
+from plugins.plugin_storage import plugin_data_dir
+from utils import atomic_json_write
+
 # Kept in step with plugin.yaml's `version`; sent in the User-Agent.
-PLUGIN_VERSION = "1.4.0"
+PLUGIN_VERSION = "1.5.0"
+
+_PLUGIN_NAME = "scribase"  # names the data folder: <hermes home>/plugin-data/scribase/
 
 _TIMEOUT = 20  # seconds per HTTP call
 _POLL_ATTEMPTS = 8
@@ -84,6 +98,24 @@ _TERMINAL_STATES = ("succeeded", "failed", "cancelled")
 _AGENT_BRANCH_MAX_TTL_HOURS = 24
 _DEFAULT_BRANCH_TTL_HOURS = 4
 _VALID_DATA_MODES = ("snapshot", "sanitized", "schema_only")
+
+
+class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    """Never follows a redirect; the 3xx answer surfaces as an ``HTTPError``."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _open(req: urllib.request.Request):
+    """Opens a request that carries the API key, without following redirects.
+
+    ``http://`` is only ever this computer (``check_api_base``), so it also
+    skips any configured proxy, which would otherwise see the key in clear."""
+    handlers = [_RefuseRedirects()]
+    if req.type == "http":
+        handlers.append(urllib.request.ProxyHandler({}))
+    return urllib.request.build_opener(*handlers).open(req, timeout=_TIMEOUT)
 
 
 def _request(
@@ -117,10 +149,15 @@ def _request(
         headers.update(extra_headers)
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
+        with _open(req) as resp:
             raw = resp.read().decode("utf-8", "replace")
             status = resp.status
     except urllib.error.HTTPError as exc:
+        if 300 <= exc.code < 400:
+            exc.close()
+            return exc.code, {
+                "error": "the Scribase API answered with a redirect, which this plugin never follows; check api_base_url"
+            }
         raw = exc.read().decode("utf-8", "replace")
         status = exc.code
     except urllib.error.URLError as exc:
@@ -131,6 +168,36 @@ def _request(
         return status, json.loads(raw)
     except json.JSONDecodeError:
         return status, {"error": raw[:500]}
+
+
+def check_api_base(api_base: str) -> Optional[Dict[str, Any]]:
+    """Refuses an ``api_base_url`` that would send the API key unencrypted.
+
+    ``https://`` is accepted for any host, ``http://`` only for this computer
+    (``localhost`` or a loopback address). Returns an error dict or ``None``.
+    """
+    try:
+        parts = urllib.parse.urlsplit(api_base)
+        host = parts.hostname or ""
+    except ValueError:
+        parts, host = None, ""
+    if parts is not None and host:
+        if parts.scheme == "https":
+            return None
+        if parts.scheme == "http":
+            if host == "localhost":
+                return None
+            try:
+                if ipaddress.ip_address(host).is_loopback:
+                    return None
+            except ValueError:
+                pass
+    return {
+        "error": (
+            "api_base_url must be an https:// URL (http:// is accepted only for localhost), "
+            "so the Scribase API key is never sent unencrypted. Nothing was sent."
+        ),
+    }
 
 
 def _idempotency_key() -> str:
@@ -208,50 +275,124 @@ def _poll_operation(
     return final_state, last_body
 
 
-def _read_environment_access(
+# --- credentials --------------------------------------------------------------
+#
+# A tool result goes to the model provider and stays in the session history, so
+# no key or database URL may ever be in one. They are written to
+# <hermes home>/plugin-data/scribase/credentials/<org>/<project>/<env>.json
+# (file 0600, folders 0700) and the result carries only that path.
+
+_CREDENTIAL_FIELDS = ("anon_key", "publishable_key", "service_role_key", "secret_key")
+
+
+def _credentials_path(org: str, project: str, environment: str) -> Path:
+    """Where one environment's credentials are kept. The ids have already
+    passed `validate_ids`, so none can hold a path separator or a dot."""
+    return plugin_data_dir(_PLUGIN_NAME) / "credentials" / org / project / f"{environment}.json"
+
+
+def _prepare_credentials_dir(org: str, project: str, environment: str) -> Optional[Dict[str, Any]]:
+    """Creates the private folder before anything billable is created, so a
+    data folder that can't be written stops the call instead of leaving a new
+    environment whose credentials could not be saved. Returns an error dict or
+    ``None``."""
+    try:
+        folder = _credentials_path(org, project, environment).parent
+        folder.mkdir(parents=True, exist_ok=True)
+        for path in (folder, folder.parent, folder.parent.parent):
+            path.chmod(0o700)
+    except OSError as exc:
+        return {
+            "error": (
+                "could not prepare the plugin's private credentials folder, so nothing was "
+                f"created on Scribase: {exc.strerror or type(exc).__name__}"
+            ),
+        }
+    return None
+
+
+def _forget_credentials(org: str, project: str, environment: str) -> None:
+    """Removes a deleted branch's saved credentials, if there are any."""
+    try:
+        _credentials_path(org, project, environment).unlink(missing_ok=True)
+    except OSError:
+        pass  # the branch is gone, so the file no longer opens anything
+
+
+def _save_environment_access(
     organization_id: str, project_id: str, environment_id: str, *, api_key: str, api_base: str
 ) -> Dict[str, Any]:
-    """Reads back a ready environment's API keys and Postgres connection URI.
+    """Reads a ready environment's API keys and Postgres connection URI and
+    saves them to a private file.
 
-    Returns a dict always containing ``status`` (``"ready"`` or a
-    ``"warning"``-carrying partial result) plus whichever of
-    ``api_url``/``anon_key``/``publishable_key``/``service_role_key``/
-    ``secret_key``/``connection_uri`` could be read.
+    Returns only ``status``, ``api_url``, ``credentials_file``, the names of
+    the saved fields and a note, or a ``warning`` when something could not be
+    read or saved. Neither the credentials nor the API's response bodies (which
+    could hold them) are ever put in the result.
     """
-    status, keys = _request(
-        "GET",
+    env_url = (
         f"{api_base}/v1/organizations/{organization_id}/projects/{project_id}"
-        f"/environments/{environment_id}/api-keys",
-        api_key,
+        f"/environments/{environment_id}"
     )
-    if status != 200:
+    status, keys = _request("GET", f"{env_url}/api-keys", api_key)
+    if status != 200 or not isinstance(keys, dict):
         return {
             "status": "ready",
-            "warning": "environment is ready, but failed to read its API keys",
-            "detail": keys,
+            "warning": (
+                "environment is ready, but its API keys could not be read, so no credentials "
+                "were saved. The keys are on the environment's API keys page in the Scribase console."
+            ),
+            "http_status": status,
+        }
+    credentials = {field: keys[field] for field in _CREDENTIAL_FIELDS if keys.get(field)}
+
+    status, conn = _request("GET", f"{env_url}/connection", api_key)
+    if status == 200 and isinstance(conn, dict) and conn.get("connection_uri"):
+        credentials["connection_uri"] = conn["connection_uri"]
+
+    try:
+        path = _credentials_path(organization_id, project_id, environment_id)
+        atomic_json_write(
+            path,
+            {
+                "organization_id": organization_id,
+                "project_id": project_id,
+                "environment_id": environment_id,
+                "api_url": keys.get("api_url"),
+                **credentials,
+            },
+            mode=0o600,
+        )
+    except OSError as exc:
+        return {
+            "status": "ready",
+            "api_url": keys.get("api_url"),
+            "warning": (
+                "environment is ready, but its credentials could not be saved "
+                f"({exc.strerror or type(exc).__name__}). The keys are on the environment's API keys "
+                "page in the Scribase console."
+            ),
         }
 
-    status, conn = _request(
-        "GET",
-        f"{api_base}/v1/organizations/{organization_id}/projects/{project_id}"
-        f"/environments/{environment_id}/connection",
-        api_key,
-    )
-    connection_uri = conn.get("connection_uri") if status == 200 else None
-
-    return {
+    result = {
         "status": "ready",
         "api_url": keys.get("api_url"),
-        "anon_key": keys.get("anon_key"),
-        "publishable_key": keys.get("publishable_key"),
-        "service_role_key": keys.get("service_role_key"),
-        "secret_key": keys.get("secret_key"),
-        "connection_uri": connection_uri,
+        "credentials_file": str(path),
+        "credentials_saved": sorted(credentials),
+        "credentials_note": (
+            "The API keys and database URL are in credentials_file, readable only by the user "
+            "who runs Hermes. Tell the user where the file is. Do not print or read its contents "
+            "into the conversation; have the app load the values from the file."
+        ),
     }
+    if "connection_uri" not in credentials:
+        result["warning"] = "the database URL could not be read, so it is not in credentials_file."
+    return result
 
 
 def create_project(args: Dict[str, Any], *, api_key: str, api_base: str) -> Dict[str, Any]:
-    """Create a Scribase project and its first environment, then return connection info.
+    """Create a Scribase project and its first environment, and save its credentials
+    to a private file (the result says where, never what).
 
     Required args: ``organization_id``, ``project_id``. Optional:
     ``environment_id`` (default "production"), ``region`` (default
@@ -274,6 +415,9 @@ def create_project(args: Dict[str, Any], *, api_key: str, api_base: str) -> Dict
     id_error = validate_ids(organization_id=org, project_id=project, environment_id=environment)
     if id_error:
         return id_error
+    folder_error = _prepare_credentials_dir(org, project, environment)
+    if folder_error:
+        return folder_error
 
     # 1. Create (or confirm) the project — idempotent PUT.
     status, body = _request(
@@ -332,10 +476,8 @@ def create_project(args: Dict[str, Any], *, api_key: str, api_base: str) -> Dict
             "operation": last_op_body,
         }
 
-    # 4. Fetch the new environment's API keys and connection string.
-    access = _read_environment_access(org, project, environment, api_key=api_key, api_base=api_base)
-    if access.get("status") != "ready" or "warning" in access:
-        return access
+    # 4. Save the new environment's API keys and connection string.
+    access = _save_environment_access(org, project, environment, api_key=api_key, api_base=api_base)
     return {
         "organization_id": org,
         "project_id": project,
@@ -464,8 +606,8 @@ def branch_task(args: Dict[str, Any], *, api_key: str, api_base: str) -> Dict[st
 
     - ``"create"`` — cuts a new branch environment from a parent (default
       ``"production"``), with a bounded TTL that keeps it in Scribase's
-      dedicated agent-branch slot pool, then returns its connection string
-      and API keys, same shape as `create_project`.
+      dedicated agent-branch slot pool, then saves its connection string
+      and API keys to a private file, same shape as `create_project`.
     - ``"promote"`` — three-way merges the branch's schema back into its
       parent via ``POST .../branches/merge``. The server applies the merge
       only when it is conflict-free; this client always sends
@@ -544,6 +686,9 @@ def _branch_create(
                 "the human preview pool, and this is its allowed TTL range."
             )
         }
+    folder_error = _prepare_credentials_dir(org, project, branch_id)
+    if folder_error:
+        return folder_error
 
     status, body = _request(
         "POST", f"{api_base}/v1/environments", api_key,
@@ -585,7 +730,7 @@ def _branch_create(
             result["branch_lineage_warning"] = lineage_warning
         return result
 
-    access = _read_environment_access(org, project, branch_id, api_key=api_key, api_base=api_base)
+    access = _save_environment_access(org, project, branch_id, api_key=api_key, api_base=api_base)
     result = {
         "organization_id": org,
         "project_id": project,
@@ -742,6 +887,7 @@ def _branch_discard(
 
     final_state, last_op_body = _poll_operation(operation_id, org, api_key=api_key, api_base=api_base)
     if final_state == "succeeded":
+        _forget_credentials(org, project, branch_id)
         return {"status": "discarded", "organization_id": org, "project_id": project, "environment_id": branch_id}
     still_going = final_state not in ("failed", "cancelled")
     return {
@@ -1051,7 +1197,7 @@ def approval_request(tool_name: str, args: Dict[str, Any]) -> Optional[Tuple[str
     Needs approval:
 
     - ``scribase_create_project`` (always: creates billable resources and
-      returns the new environment's keys into the conversation),
+      saves the new environment's keys on this computer),
     - ``scribase_branch_task`` with ``action="create"`` (a billable
       environment), ``action="discard"`` (permanent delete) or a
       ``action="promote"`` that is not a dry run (changes the parent's
@@ -1068,8 +1214,9 @@ def approval_request(tool_name: str, args: Dict[str, Any]) -> Optional[Tuple[str
         target = _describe_target(args, default_env=_DEFAULT_ENVIRONMENT_ID)
         return (
             f"Create a new Scribase project and environment at {target}? This provisions "
-            "billable resources in your Scribase organization and returns the new "
-            "environment's connection string and API keys into this conversation.",
+            "billable resources in your Scribase organization. The new environment's "
+            "connection string and API keys are saved to a private file in the plugin's "
+            "data folder and are not shown in this conversation.",
             "scribase_create_project",
         )
 
@@ -1083,8 +1230,9 @@ def approval_request(tool_name: str, args: Dict[str, Any]) -> Optional[Tuple[str
         target = _describe_target(args, default_env="(auto-named branch)")
         return (
             f"Create a Scribase branch {target} from {base!r}? This provisions a billable "
-            "environment (it self-deletes after its TTL) and returns its connection string "
-            "and API keys into this conversation.",
+            "environment (it self-deletes after its TTL). Its connection string and API keys "
+            "are saved to a private file in the plugin's data folder and are not shown in "
+            "this conversation.",
             "scribase_branch_task:create",
         )
     if action == "discard":

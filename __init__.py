@@ -4,8 +4,9 @@ Registers five tools against Scribase's public REST API
 (https://api.scribase.com):
 
 - `scribase_create_project` — provisions a new hosted Postgres backend
-  project and returns its connection string and API keys. Asks the user
-  first (see the approval hook below).
+  project and saves its connection string and API keys to a private file;
+  the result only says where. Asks the user first (see the approval hook
+  below).
 - `scribase_lint_migration` — submits a migration's SQL to Scribase's real
   migration-safety linter (missing-RLS, unsafe grants/policies, etc.) and
   returns Block/Warn findings. `apply` is always sent as `false`; this tool
@@ -40,12 +41,16 @@ CLI/slash commands, no runtime overrides of Hermes internals.
 
 Network calls: only to `api_base_url` (default `https://api.scribase.com`,
 overridable for an Enterprise dedicated deployment via the plugin's
-`api_base_url` config key, never a secret) — see tools.py.
+`api_base_url` config key, never a secret; it must be `https://` unless it
+points at this computer). Redirects are never followed, so the API key can't
+be carried to another host — see tools.py.
 
 Credentials: the Scribase organization API key is read through Hermes's
 secret scope (`agent.secret_scope.get_secret("SCRIBASE_API_KEY")`), per the
 plugin-catalog's credential rule. This plugin never reads `.env` files or
-`os.environ` directly, and stores no credentials of its own.
+`os.environ` directly. The credentials of an environment it creates are
+written to a private file (mode 0600) under
+`<hermes home>/plugin-data/scribase/credentials/`, never into a tool result.
 """
 
 from __future__ import annotations
@@ -92,7 +97,8 @@ def _make_handler(
         if not api_key:
             return json.dumps(_MISSING_KEY_ERROR)
         try:
-            result = call(args, api_key=api_key, api_base=_api_base(ctx))
+            api_base = _api_base(ctx)
+            result = tools.check_api_base(api_base) or call(args, api_key=api_key, api_base=api_base)
         except Exception as exc:  # noqa: BLE001 - handler contract: never raise
             logger.exception("%s failed", tool_name)
             result = {"error": f"unexpected error: {exc}"}

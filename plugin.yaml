@@ -1,8 +1,8 @@
 name: scribase
-version: "1.4.0"
-description: "Provision a hosted Postgres backend project on Scribase (api.scribase.com), lint a SQL migration for real safety issues (missing RLS, unsafe grants/policies) before running it, run read-only queries against the project's database, give an agent a real copy-on-write Postgres branch to create, promote, or discard for one task, and give the agent real persistent memory (store/recall/search/forget) backed by a Postgres table in its own project. Creating a project or branch, discarding a branch and a real (non-dry-run) merge each ask the user first through Hermes's approval gate."
+version: "1.5.0"
+description: "Provision a hosted Postgres backend project on Scribase (api.scribase.com), lint a SQL migration for real safety issues (missing RLS, unsafe grants/policies) before running it, run read-only queries against the project's database, give an agent a real copy-on-write Postgres branch to create, promote, or discard for one task, and give the agent real persistent memory (store/recall/search/forget) backed by a Postgres table in its own project. Creating a project or branch, discarding a branch and a real (non-dry-run) merge each ask the user first through Hermes's approval gate. A new environment's API keys and connection string are saved to a private file in the plugin's data folder, never returned into the conversation."
 author: Scribase
-requires_hermes: ">=0.20.1"
+requires_hermes: ">=0.22.0"
 provides_tools:
   - scribase_create_project
   - scribase_lint_migration
