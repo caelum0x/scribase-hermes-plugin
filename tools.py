@@ -76,7 +76,7 @@ from plugins.plugin_storage import plugin_data_dir
 from utils import atomic_json_write
 
 # Kept in step with plugin.yaml's `version`; sent in the User-Agent.
-PLUGIN_VERSION = "1.5.0"
+PLUGIN_VERSION = "1.5.1"
 
 _PLUGIN_NAME = "scribase"  # names the data folder: <hermes home>/plugin-data/scribase/
 
