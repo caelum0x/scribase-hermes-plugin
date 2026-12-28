@@ -196,7 +196,8 @@ automatically the first time `store` is called in a project; nothing needs
 to be set up by hand first. Its only policy is scoped `to service_role`, so
 a client holding the project's anon/publishable key can neither read nor
 write it. (1.3.0 created a policy with no role, which applied to every role;
-1.4.0 drops it the next time `store` runs in a project that has it.) An optional `scope` namespaces memories (one
+since 1.5.1 the next `store` in a project that has it narrows it to
+`service_role`.) An optional `scope` namespaces memories (one
 scope per end user or per conversation) so more than one can share a
 project without reading each other's.
 
@@ -326,8 +327,8 @@ key is never sent unencrypted.
     local credentials file.
   - `scribase_memory_task` with `action="store"` creates a new table
     (`hermes_agent_memories`) in the project the first time it is called
-    there (RLS on, one policy scoped `to service_role`; it also drops the
-    role-less policy 1.3.0 created, if present), and inserts one row per
+    there (RLS on, one policy scoped `to service_role`; it also narrows the
+    role-less policy 1.3.0 created to `service_role`, if present), and inserts one row per
     call thereafter. `action="forget"`
     deletes exactly one row by id. `action="recall"`/`action="search"` only
     read. No action in this tool can touch any table other than

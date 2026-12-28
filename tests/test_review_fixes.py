@@ -224,23 +224,64 @@ class DiscardTests(unittest.TestCase):
         self.assertTrue(api.calls[1][1].endswith("/environments/agent-1"))
 
 
-class MemoryPolicyTests(unittest.TestCase):
-    def _ddl(self):
-        api = FakeApi((200, {}), (200, {"statements": [{"rows": [{"id": "x"}]}]}))
-        run(tools.memory_task, {"action": "store", "organization_id": "acme", "project_id": "store",
-                                "content": "hi"}, api)
-        return api.calls[0][2]["query"].lower()
+READY = {"has_table": True, "has_rls": True, "has_policy": True, "has_open_policy": False}
+NEW = {"has_table": False, "has_rls": False, "has_policy": False, "has_open_policy": False}
+FROM_1_3_0 = {"has_table": True, "has_rls": True, "has_policy": False, "has_open_policy": True}
 
-    def test_no_role_less_policy(self):
-        ddl = self._ddl()
-        for stmt in re.findall(r"create policy[^;]*", ddl):
-            self.assertIn("to service_role", stmt)
 
-    def test_drops_the_1_3_0_policy(self):
-        self.assertIn("drop policy if exists hermes_agent_memories_service_all", self._ddl())
+class MemorySetupTests(unittest.TestCase):
+    args = {"action": "store", "organization_id": "acme", "project_id": "store", "content": "hi"}
 
-    def test_rls_stays_on(self):
-        self.assertIn("enable row level security", self._ddl())
+    def _store(self, *responses):
+        api = FakeApi(*responses)
+        return run(tools.memory_task, self.args, api), api
+
+    def test_policies_are_for_service_role_only(self):
+        for state in (NEW, FROM_1_3_0):
+            sql = tools._memory_setup_sql(state)
+            policies = re.findall(r"(?:create|alter) policy[^;]*", sql)
+            self.assertTrue(policies)
+            for stmt in policies:
+                self.assertIn("to service_role", stmt)
+
+    def test_new_table_has_rls_and_a_policy_the_lint_can_see(self):
+        sql = tools._memory_setup_sql(NEW)
+        self.assertIn("enable row level security;", sql)
+        self.assertRegex(sql, r"; create policy ")
+        self.assertNotIn("$", sql)  # nothing hidden in a do block
+        self.assertNotIn("(true)", sql)  # the lint refuses it for any role
+
+    def test_setup_never_needs_confirmation(self):
+        for state in (NEW, FROM_1_3_0):
+            self.assertNotRegex(tools._memory_setup_sql(state), r"\b(drop|truncate|delete)\b")
+
+    def test_ready_project_gets_no_ddl(self):
+        result, api = self._store((200, {"rows": [READY]}), (200, {"statements": [{"rows": [{"id": "x"}]}]}))
+        self.assertEqual(result["status"], "stored")
+        self.assertEqual([c[1].rsplit("/", 1)[1] for c in api.calls], ["query", "execute"])
+        self.assertTrue(api.calls[1][2]["query"].startswith("insert into "))
+
+    def test_unconfirmed_setup_is_an_error(self):
+        waiting = (200, {"status": "confirmation_required", "destructive": [{}]})
+        result, api = self._store((200, {"rows": [NEW]}), waiting, (200, {"rows": [NEW]}), waiting)
+        self.assertIn("error", result)
+        self.assertFalse(any("insert into" in c[2]["query"] for c in api.calls))
+
+    def test_setup_lost_to_a_parallel_call(self):
+        result, _ = self._store((200, {"rows": [NEW]}), (400, {"code": "statement_failed"}),
+                                (200, {"rows": [READY]}), (200, {"statements": [{"rows": [{"id": "x"}]}]}))
+        self.assertEqual(result["status"], "stored")
+
+    def test_store_without_a_returned_row_is_an_error(self):
+        result, _ = self._store((200, {"rows": [READY]}), (200, {"statements": []}))
+        self.assertIn("error", result)
+
+    def test_nothing_stored_yet_is_not_an_error(self):
+        missing = (400, {"code": "query_failed", "detail": "relation does not exist\n(SQLSTATE 42P01)"})
+        result = run(tools.memory_task, {**self.args, "action": "recall"}, FakeApi(missing))
+        self.assertEqual((result["status"], result["memories"]), ("ok", []))
+        result = run(tools.memory_task, {**self.args, "action": "forget", "memory_id": MEMORY_ID}, FakeApi(missing))
+        self.assertEqual(result["status"], "not_found")
 
 
 MEMORY_ID = "4a2c5a00-5f0a-43d9-9337-edd894ca4293"
@@ -310,6 +351,24 @@ class MemoryPostgresTests(unittest.TestCase):
         self.assertEqual(self._call("forget", **target).get("status"), "forgotten")
         self.assertEqual(self._call("forget", **target).get("status"), "not_found")
         self.assertEqual([m["content"] for m in self._call("recall")["memories"]], ["prefers terse replies"])
+
+    def test_only_service_role_reads_the_table(self):
+        self._call("store", content="private")
+        self._psql("create role anon")
+        self._psql(f"grant select on {tools._MEMORY_TABLE} to anon, service_role")
+        for role, count in (("anon", "0"), ("service_role", "1")):
+            seen = self._psql(f"set role {role}; select count(*) from {tools._MEMORY_TABLE}")
+            self.assertEqual(seen.stdout.strip(), count, role)
+
+    def test_policy_from_1_3_0_is_narrowed(self):
+        self._call("store", content="kept")
+        self._psql(f"drop policy hermes_agent_memories_service_role on {tools._MEMORY_TABLE}; "
+                   f"create policy hermes_agent_memories_service_all on {tools._MEMORY_TABLE} "
+                   "for all using (true) with check (true)")
+        self.assertEqual(self._call("store", content="new")["status"], "stored")
+        roles = self._psql("select distinct roles from pg_policies where tablename = 'hermes_agent_memories'")
+        self.assertEqual(roles.stdout.strip(), "{service_role}")
+        self.assertEqual(len(self._call("recall")["memories"]), 2)
 
 
 class ApprovalTests(unittest.TestCase):

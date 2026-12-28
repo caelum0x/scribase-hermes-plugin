@@ -909,8 +909,7 @@ def _branch_discard(
 #
 # Backs a Hermes agent's persistent memory with one dedicated table per
 # project, `public.hermes_agent_memories`, created on first use and reused
-# after that (idempotent — every DDL statement below is written so a second
-# call never errors). `scope` lets more than one agent/user share a project
+# after that (the setup only sends what is still missing). `scope` lets more than one agent/user share a project
 # without reading each other's memories (e.g. one scope per end user or per
 # conversation); it defaults to `"default"` for a single-agent setup.
 
@@ -965,61 +964,112 @@ def _sql_literal(value: str) -> str:
     return f"convert_from(decode('{hex_value}', 'hex'), 'UTF8')"
 
 
-def _ensure_memory_table(organization_id: str, project_id: str, environment_id: str, *, api_key: str, api_base: str):
-    """Idempotent DDL: creates the memory table and its scope index if they
-    do not already exist, and keeps row level security on with no policy
-    that any client role can use. Safe to call on every `memory_task`
-    invocation — every statement here is a no-op on a project that is
-    already set up.
+_MEMORY_STATE_QUERY = (
+    f"select to_regclass('{_MEMORY_TABLE}') is not null as has_table, "
+    "coalesce((select relrowsecurity from pg_class "
+    f"where oid = to_regclass('{_MEMORY_TABLE}')), false) as has_rls, "
+    "exists (select 1 from pg_policies where schemaname = 'public' "
+    "and tablename = 'hermes_agent_memories' "
+    "and policyname = 'hermes_agent_memories_service_role') as has_policy, "
+    "exists (select 1 from pg_policies where schemaname = 'public' "
+    "and tablename = 'hermes_agent_memories' "
+    "and policyname = 'hermes_agent_memories_service_all' "
+    "and 'public' = any (roles)) as has_open_policy;"
+)
 
-    The only policy is ``hermes_agent_memories_service_role``, scoped
-    ``to service_role`` (and created only where that role exists). With RLS
-    on and no policy for them, ``anon``/``authenticated`` callers — anyone
-    holding the project's publishable/anon key — can read or write nothing.
 
-    Version 1.3.0 created ``hermes_agent_memories_service_all``, a role-less
-    ``for all using (true) with check (true)`` policy that applied to every
-    database role, anon included. This drops it on the next call in any
-    project that still has it.
+def _memory_setup_sql(state: Dict[str, Any]) -> str:
+    """The statements a project in ``state`` still needs, or ``""``.
+
+    Three rules of the control plane's execute route shape this:
+
+    - its migration lint refuses a script that creates a ``public`` table
+      without a policy it can see, and it doesn't look inside a ``do`` block,
+      so ``create policy`` has to be a statement of its own;
+    - the same lint refuses ``using (true)``, whatever role the policy is for,
+      so the predicate names the role again;
+    - a ``DROP`` is answered with ``confirmation_required`` and nothing in the
+      script runs. The role-less 1.3.0 policy is therefore narrowed to
+      ``service_role`` with ``alter policy`` instead of being dropped.
+
+    ``create policy`` has no ``if not exists``, hence the state check first.
     """
-    ddl = (
-        f"create table if not exists {_MEMORY_TABLE} ("
-        "id uuid primary key default gen_random_uuid(), "
-        "scope text not null default 'default', "
-        "content text not null, "
-        "metadata jsonb not null default '{}'::jsonb, "
-        "created_at timestamptz not null default now()"
-        "); "
-        f"create index if not exists hermes_agent_memories_scope_idx "
-        f"on {_MEMORY_TABLE} (scope, created_at desc); "
-        f"alter table {_MEMORY_TABLE} enable row level security; "
-        f"drop policy if exists hermes_agent_memories_service_all on {_MEMORY_TABLE}; "
-        "do $hermes_memory_policy$ "
-        "begin "
-        "if exists (select 1 from pg_roles where rolname = 'service_role') "
-        "and not exists ("
-        "  select 1 from pg_policies"
-        "  where schemaname = 'public' and tablename = 'hermes_agent_memories'"
-        "    and policyname = 'hermes_agent_memories_service_role'"
-        ") then "
-        "  create policy hermes_agent_memories_service_role on "
-        f"  {_MEMORY_TABLE} for all to service_role using (true) with check (true); "
-        "end if; "
-        "end "
-        "$hermes_memory_policy$;"
-    )
-    status, body = _request(
-        "POST",
+    statements = []
+    if not state.get("has_table"):
+        statements += [
+            f"create table if not exists {_MEMORY_TABLE} ("
+            "id uuid primary key default gen_random_uuid(), "
+            "scope text not null default 'default', "
+            "content text not null, "
+            "metadata jsonb not null default '{}'::jsonb, "
+            "created_at timestamptz not null default now()"
+            ")",
+            f"create index if not exists hermes_agent_memories_scope_idx "
+            f"on {_MEMORY_TABLE} (scope, created_at desc)",
+        ]
+    if not state.get("has_rls"):
+        statements.append(f"alter table {_MEMORY_TABLE} enable row level security")
+    if state.get("has_open_policy"):
+        statements.append(
+            f"alter policy hermes_agent_memories_service_all on {_MEMORY_TABLE} to service_role"
+        )
+    if not state.get("has_policy"):
+        statements.append(
+            f"create policy hermes_agent_memories_service_role on {_MEMORY_TABLE} "
+            "for all to service_role "
+            "using (current_user = 'service_role') with check (current_user = 'service_role')"
+        )
+    return "".join(f"{statement}; " for statement in statements).strip()
+
+
+def _ensure_memory_table(organization_id: str, project_id: str, environment_id: str, *, api_key: str, api_base: str):
+    """Creates the memory table, its scope index and its policy where they are
+    missing; returns an error dict, or ``None`` when the table is ready.
+
+    The only policy is scoped ``to service_role``. With RLS on and no policy
+    for them, ``anon``/``authenticated`` callers — anyone holding the
+    project's publishable/anon key — can read or write nothing. Version 1.3.0
+    created ``hermes_agent_memories_service_all`` for every role, anon
+    included; a project that still has it gets it narrowed here.
+
+    Reads the current state first, so a project that is already set up gets
+    one read and no DDL.
+    """
+    base = (
         f"{api_base}/v1/organizations/{organization_id}/projects/{project_id}"
-        f"/environments/{environment_id}/database/execute",
-        api_key,
-        body={"query": ddl},
+        f"/environments/{environment_id}/database"
     )
-    if status == 0:
-        return body
-    if status != 200:
-        return {"error": "failed to prepare the memory table", "status": status, "detail": body}
-    return None
+    failure = None
+    # Twice: when another call sets the table up at the same moment, this
+    # one's DDL fails, and the second look finds nothing left to do.
+    for _ in range(2):
+        status, body = _request("POST", f"{base}/query", api_key,
+                                body={"query": _MEMORY_STATE_QUERY, "limit": 1})
+        if status == 0:
+            return body
+        rows = body.get("rows") if status == 200 and isinstance(body, dict) else None
+        if not rows:
+            return {"error": "failed to check the memory table", "status": status, "detail": body}
+        ddl = _memory_setup_sql(rows[0])
+        if not ddl:
+            return None
+        status, body = _request("POST", f"{base}/execute", api_key, body={"query": ddl})
+        if status == 0:
+            return body
+        if status == 200 and isinstance(body, dict) and body.get("status") == "committed":
+            return None
+        failure = {"error": "failed to prepare the memory table", "status": status, "detail": body}
+    return failure
+
+
+def _memory_table_missing(status: int, body: Any) -> bool:
+    """Whether a call failed only because nothing was ever stored in this
+    project, so the memory table doesn't exist (SQLSTATE 42P01)."""
+    return (
+        status == 400 and isinstance(body, dict)
+        and (body.get("code") in ("relation_does_not_exist", "undefined_table")
+             or "(SQLSTATE 42P01)" in str(body.get("detail") or ""))
+    )
 
 
 def memory_task(args: Dict[str, Any], *, api_key: str, api_base: str) -> Dict[str, Any]:
@@ -1090,7 +1140,9 @@ def memory_task(args: Dict[str, Any], *, api_key: str, api_base: str) -> Dict[st
             return {"error": "failed to store memory", "status": status, "detail": body}
         statements = body.get("statements") or []
         rows = statements[0].get("rows") if statements and isinstance(statements[0], dict) else None
-        row = rows[0] if rows else {}
+        if not rows:
+            return {"error": "failed to store memory", "status": status, "detail": body}
+        row = rows[0]
         return {
             "status": "stored",
             "scope": scope,
@@ -1118,6 +1170,8 @@ def memory_task(args: Dict[str, Any], *, api_key: str, api_base: str) -> Dict[st
         )
         if status == 0:
             return body
+        if _memory_table_missing(status, body):
+            return {"status": "not_found", "scope": scope, "memory_id": memory_id}
         if status != 200 or not isinstance(body, dict):
             return {"error": "failed to forget memory", "status": status, "detail": body}
         statements = body.get("statements") or []
@@ -1156,7 +1210,7 @@ def memory_task(args: Dict[str, Any], *, api_key: str, api_base: str) -> Dict[st
     )
     if status == 0:
         return body
-    if status == 400 and isinstance(body, dict) and body.get("code") in ("relation_does_not_exist", "undefined_table"):
+    if _memory_table_missing(status, body):
         # No memory has ever been stored in this project yet — the table
         # from `_ensure_memory_table` doesn't exist. Not an error: there is
         # nothing to recall.
