@@ -23,6 +23,7 @@ import os
 import pathlib
 import re
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -240,6 +241,75 @@ class MemoryPolicyTests(unittest.TestCase):
 
     def test_rls_stays_on(self):
         self.assertIn("enable row level security", self._ddl())
+
+
+MEMORY_ID = "4a2c5a00-5f0a-43d9-9337-edd894ca4293"
+
+
+class ForgetTests(unittest.TestCase):
+    args = {"action": "forget", "organization_id": "acme", "project_id": "store",
+            "scope": "user-42", "memory_id": MEMORY_ID}
+
+    def test_id_is_compared_as_uuid(self):
+        api = FakeApi((200, {"statements": [{"rows": [{"id": MEMORY_ID}]}]}))
+        result = run(tools.memory_task, self.args, api)
+        self.assertEqual(result["status"], "forgotten")
+        self.assertRegex(api.calls[0][2]["query"], r"where id = convert_from\([^;]*'UTF8'\)::uuid and scope = ")
+
+    def test_bad_id_never_reaches_the_api(self):
+        for bad in ("", "42", MEMORY_ID + "0", MEMORY_ID + "' or true --"):
+            api = FakeApi()
+            self.assertIn("error", run(tools.memory_task, {**self.args, "memory_id": bad}, api), bad)
+            self.assertEqual(api.calls, [], bad)
+
+
+@unittest.skipUnless(os.environ.get("SCRIBASE_TEST_DATABASE_URL"),
+                     "set SCRIBASE_TEST_DATABASE_URL to an empty throwaway Postgres database")
+class MemoryPostgresTests(unittest.TestCase):
+    """The SQL the memory tool sends, run by a real Postgres through `psql`.
+
+    Everything happens in one transaction per call against a throwaway
+    database; the memory table is dropped before and after.
+    """
+
+    args = {"organization_id": "acme", "project_id": "store", "scope": "user-42"}
+
+    def _psql(self, sql):
+        return subprocess.run(
+            ["psql", "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=verbose",
+             os.environ["SCRIBASE_TEST_DATABASE_URL"], "-c", sql],
+            capture_output=True, text=True, check=False)
+
+    def _api(self, method, url, api_key, body=None, extra_headers=None):
+        sql = body["query"]
+        returns_rows = sql.startswith("select") or " returning " in sql
+        if returns_rows:
+            sql = f"with r as ({sql.rstrip(';')}) select coalesce(json_agg(r), '[]') from r"
+        done = self._psql(sql)
+        if done.returncode:
+            return 400, {"code": "query_failed", "detail": done.stderr}
+        rows = json.loads(done.stdout) if returns_rows else []
+        if url.endswith("/database/query"):
+            return 200, {"rows": rows, "row_count": len(rows), "truncated": False}
+        return 200, {"status": "committed", "statements": [{"rows": rows}]}
+
+    def setUp(self):
+        self._psql(f"drop table if exists {tools._MEMORY_TABLE}")
+        self.addCleanup(self._psql, f"drop table if exists {tools._MEMORY_TABLE}")
+        self._psql("create role service_role")  # already there is fine
+
+    def _call(self, action, **args):
+        return run(tools.memory_task, {**self.args, "action": action, **args}, self._api)
+
+    def test_forget_deletes_exactly_one_memory(self):
+        first = self._call("store", content="prefers dark mode")
+        self._call("store", content="prefers terse replies")
+        self.assertEqual(first["status"], "stored", first)
+        target = {"memory_id": first["memory_id"]}
+        self.assertEqual(self._call("forget", scope="someone-else", **target).get("status"), "not_found")
+        self.assertEqual(self._call("forget", **target).get("status"), "forgotten")
+        self.assertEqual(self._call("forget", **target).get("status"), "not_found")
+        self.assertEqual([m["content"] for m in self._call("recall")["memories"]], ["prefers terse replies"])
 
 
 class ApprovalTests(unittest.TestCase):

@@ -919,7 +919,7 @@ _MEMORY_SCOPE_MAX_LEN = 128
 _MEMORY_CONTENT_MAX_LEN = 8192
 _VALID_MEMORY_ACTIONS = ("store", "recall", "search", "forget")
 # A Postgres UUID's canonical textual form — validated before any `forget`
-# call builds a `WHERE id = '<memory_id>'` clause from it.
+# call builds a `WHERE id = <memory_id>::uuid` clause from it.
 _UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
@@ -1104,8 +1104,10 @@ def memory_task(args: Dict[str, Any], *, api_key: str, api_base: str) -> Dict[st
             return {"error": "memory_id is required for action='forget' (the id a prior store returned)."}
         if not _UUID_RE.match(memory_id):
             return {"error": "memory_id must be a UUID, as returned by a prior action='store' call."}
+        # The cast is required: `id` is a uuid column and `_sql_literal()` builds
+        # a text expression, and Postgres has no `uuid = text` operator (42883).
         query = (
-            f"delete from {_MEMORY_TABLE} where id = {_sql_literal(memory_id)} "
+            f"delete from {_MEMORY_TABLE} where id = {_sql_literal(memory_id)}::uuid "
             f"and scope = {_sql_literal(scope)} returning id;"
         )
         status, body = _request(
